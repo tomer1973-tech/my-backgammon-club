@@ -27,7 +27,9 @@ import { revalidatePath }     from 'next/cache'
 import { redirect }           from 'next/navigation'
 import { db }                 from '@/lib/db'
 import { requireSessionUser } from '@/lib/session'
-import { applyEloIfRated }    from '@/lib/elo'
+import { canViewMatchesOf }   from '@/lib/access'
+import { recordGameTx, afterGameRecorded } from '@/lib/match-engine'
+import { rebuildStandings }   from '@/lib/standings'
 import { overrideMatchScore } from '@/actions/corrections'
 import { getTournamentWithMembers } from '@/actions/tournament'
 import {
@@ -41,9 +43,6 @@ import {
 } from '@/validations'
 import { generateRoundRobin }        from '@/lib/tournament/round-robin'
 import { generateSingleElimination } from '@/lib/tournament/single-elimination'
-import {
-  GAME_TYPE_MULTIPLIER,
-} from '@/types'
 import type {
   ActionResult,
   Match,
@@ -112,16 +111,18 @@ const matchInclude = {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function getMatch(matchId: string): Promise<Match> {
-  await requireSessionUser()
+  const user = await requireSessionUser()
 
   const m = await db.match.findUniqueOrThrow({
     where:   { id: matchId },
-    include: matchInclude,
+    include: { ...matchInclude, tournament: { select: { isSystem: true } } },
   })
+  if (!await canViewMatchesOf(m.tournamentId, user)) throw new Error('Match not found')
 
   return {
     id:           m.id,
     tournamentId: m.tournamentId,
+    isRanked:     m.tournament.isSystem,
     player1Id:    m.player1Id,
     player2Id:    m.player2Id,
     player1Name:  resolveName(m.player1),
@@ -158,7 +159,7 @@ export async function getMatch(matchId: string): Promise<Match> {
 }
 
 export async function getTournamentMatches(tournamentId: string): Promise<MatchSummary[]> {
-  await requireSessionUser()
+  await getTournamentWithMembers(tournamentId) // enforces private-tournament access
 
   const matches = await db.match.findMany({
     where:   { tournamentId },
@@ -246,6 +247,17 @@ export async function createMatch(
   if (!parsed.success) return { success: false, error: parsed.error.errors[0].message }
 
   const { tournamentId, player1Id, player2Id, targetScore, scheduledAt } = parsed.data
+
+  // Only people in the tournament may set up matches in it. Ranked 1-on-1
+  // matches are created by challenges and matchmaking, never directly.
+  const tournament = await db.tournament.findUnique({
+    where:  { id: tournamentId, deletedAt: null },
+    select: { createdById: true, isSystem: true, members: { where: { playerId: user.id }, select: { id: true } } },
+  })
+  if (!tournament || tournament.isSystem) return { success: false, error: 'Tournament not found.' }
+  if (user.role !== 'ADMIN' && tournament.createdById !== user.id && tournament.members.length === 0) {
+    return { success: false, error: 'Only members of this tournament can add matches.' }
+  }
 
   // Verify both members belong to this tournament
   const [m1, m2] = await Promise.all([
@@ -569,41 +581,28 @@ export async function generateEliminationBracket(
   return { success: true, data: { created: specs.length, rounds, byes } }
 }
 
-/**
- * Advance the winner of a just-completed bracket match into its next match.
- * No-op for non-bracket matches or the final (no nextMatch). Idempotent enough
- * for our flow: it only writes the winner into the designated empty slot.
- */
-async function advanceBracketWinner(matchId: string): Promise<void> {
-  const m = await db.match.findUnique({
-    where:  { id: matchId },
-    select: { status: true, winnerId: true, nextMatchId: true, nextMatchSlot: true, tournamentId: true },
+/** Players in the match, the tournament's organizers/creator, managers and admins may act on it. */
+async function canActOnMatch(
+  match: { tournamentId: string; player1Id: string | null; player2Id: string | null; tournament: { createdById: string } },
+  user: { id: string; role: string },
+): Promise<boolean> {
+  if (user.role === 'ADMIN' || user.role === 'TOURNAMENT_MANAGER') return true
+  if (match.tournament.createdById === user.id) return true
+  const member = await db.tournamentMember.findFirst({
+    where: { tournamentId: match.tournamentId, playerId: user.id },
   })
-  if (!m || m.status !== 'COMPLETED' || !m.winnerId || !m.nextMatchId || !m.nextMatchSlot) return
-
-  await db.match.update({
-    where: { id: m.nextMatchId },
-    data:  m.nextMatchSlot === 1 ? { player1Id: m.winnerId } : { player2Id: m.winnerId },
-  })
-
-  revalidatePath(`/tournaments/${m.tournamentId}/matches`)
+  if (!member) return false
+  return member.memberRole === 'ORGANIZER' || member.id === match.player1Id || member.id === match.player2Id
 }
+
+/** Ranked 1-on-1 matches move ratings, so only the live board may score them. */
+const RANKED_LOCKED = 'Ranked matches are scored automatically on the live board.'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RECORD A GAME WITHIN THE MATCH
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Records a completed game within an active match.
- *
- * Process:
- *  1. Determine points = cubeValue × gameTypeMultiplier
- *  2. Increment winner's match score
- *  3. If winner's score >= targetScore → complete the match atomically
- *  4. Otherwise → persist new scores, reset cube to center
- *
- * Returns: { matchComplete, winnerId? } so the client can react.
- */
+/** Records a completed game by hand (over-the-board play). Scoring lives in lib/match-engine. */
 export async function recordGameInMatch(
   data: unknown,
 ): Promise<ActionResult<{ matchComplete: boolean; winnerId?: string | null }>> {
@@ -613,117 +612,32 @@ export async function recordGameInMatch(
   if (!parsed.success) return { success: false, error: parsed.error.errors[0].message }
 
   const { matchId, winnerId, gameType } = parsed.data
+  return scoreGame(user, matchId, winnerId, gameType as GameType)
+}
 
+async function scoreGame(
+  user: { id: string; role: string },
+  matchId: string,
+  winnerId: string,
+  gameType: GameType,
+): Promise<ActionResult<{ matchComplete: boolean; winnerId?: string | null }>> {
   const match = await db.match.findUnique({
-    where: { id: matchId },
-    include: { tournament: { select: { pointsPerWin: true, id: true, createdById: true } } },
+    where:   { id: matchId },
+    include: { tournament: { select: { createdById: true, isSystem: true } } },
   })
-  if (!match)              return { success: false, error: 'Match not found.' }
-  if (match.status !== 'ACTIVE') return { success: false, error: 'Match is not active.' }
-  if (!match.player1Id || !match.player2Id) {
-    return { success: false, error: 'This match is still waiting for both players.' }
+  if (!match) return { success: false, error: 'Match not found.' }
+  if (match.tournament.isSystem) return { success: false, error: RANKED_LOCKED }
+  if (!await canActOnMatch(match, user)) {
+    return { success: false, error: 'You are not authorized to record games in this match.' }
   }
 
-  // Auth: only the players in this match, tournament organizer/owner, or admin may record games
-  if (user.role !== 'ADMIN' && user.role !== 'TOURNAMENT_MANAGER') {
-    const userMember = await db.tournamentMember.findFirst({
-      where: { tournamentId: match.tournamentId, playerId: user.id },
-    })
-    const isPlayer    = userMember && (userMember.id === match.player1Id || userMember.id === match.player2Id)
-    const isOrganizer = userMember?.memberRole === 'ORGANIZER' || match.tournament.createdById === user.id
-    if (!isPlayer && !isOrganizer) {
-      return { success: false, error: 'You are not authorized to record games in this match.' }
-    }
+  try {
+    const recorded = await db.$transaction(tx => recordGameTx(tx, { matchId, winnerId, gameType }))
+    await afterGameRecorded(recorded)
+    return { success: true, data: { matchComplete: recorded.matchComplete, winnerId: recorded.winnerId } }
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : 'Could not record the game.' }
   }
-
-  if (winnerId !== match.player1Id && winnerId !== match.player2Id) {
-    return { success: false, error: 'Winner must be one of the two players.' }
-  }
-
-  const loserId = winnerId === match.player1Id ? match.player2Id : match.player1Id
-
-  const multiplier    = GAME_TYPE_MULTIPLIER[gameType as GameType]
-  const pointsAwarded = match.cubeValue * multiplier
-  const gameNumber    = await db.matchGame.count({ where: { matchId } }) + 1
-
-  const isP1Win       = winnerId === match.player1Id
-  const newP1Score    = match.player1Score + (isP1Win ? pointsAwarded : 0)
-  const newP2Score    = match.player2Score + (isP1Win ? 0 : pointsAwarded)
-  const matchComplete = newP1Score >= match.targetScore || newP2Score >= match.targetScore
-  const matchWinnerId = matchComplete ? winnerId : null
-  const matchLoserId  = matchComplete ? loserId  : null
-
-  if (matchComplete) {
-    // Atomic: create game + finish match + update member stats
-    await db.$transaction([
-      db.matchGame.create({
-        data: {
-          matchId, gameNumber, winnerId, loserId,
-          cubeValue: match.cubeValue,
-          gameType:  gameType as import('@prisma/client').GameType,
-          pointsAwarded,
-        },
-      }),
-      db.match.update({
-        where: { id: matchId },
-        data:  {
-          player1Score: newP1Score,
-          player2Score: newP2Score,
-          status:       'COMPLETED',
-          winnerId:     matchWinnerId,
-          completedAt:  new Date(),
-          duration:     match.startedAt
-            ? Math.round((Date.now() - match.startedAt.getTime()) / 1000)
-            : null,
-          // Reset cube (for record)
-          cubeValue:   1,
-          cubeOwnerId: null,
-        },
-      }),
-      db.tournamentMember.update({
-        where: { id: matchWinnerId! },
-        data:  {
-          wins:   { increment: 1 },
-          points: { increment: match.tournament.pointsPerWin },
-        },
-      }),
-      db.tournamentMember.update({
-        where: { id: matchLoserId! },
-        data:  { losses: { increment: 1 } },
-      }),
-    ])
-  } else {
-    // Atomic: create game + update match scores + reset cube to center
-    await db.$transaction([
-      db.matchGame.create({
-        data: {
-          matchId, gameNumber, winnerId, loserId,
-          cubeValue: match.cubeValue,
-          gameType:  gameType as import('@prisma/client').GameType,
-          pointsAwarded,
-        },
-      }),
-      db.match.update({
-        where: { id: matchId },
-        data:  {
-          player1Score: newP1Score,
-          player2Score: newP2Score,
-          cubeValue:    1,       // cube resets to center after each game
-          cubeOwnerId:  null,
-        },
-      }),
-    ])
-  }
-
-  revalidatePath(`/tournaments/${match.tournament.id}/matches/${matchId}`)
-  revalidatePath(`/tournaments/${match.tournament.id}/standings`)
-  if (matchComplete) {
-    revalidatePath(`/tournaments/${match.tournament.id}/matches`)
-    await advanceBracketWinner(matchId)   // bracket: push winner into next match (no-op otherwise)
-    await applyEloIfRated(matchId)        // ranked rating update (no-op outside the Friendly Matches tournament)
-  }
-
-  return { success: true, data: { matchComplete, winnerId: matchWinnerId } }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -746,9 +660,10 @@ export async function acceptDouble(
 
   const match = await db.match.findUnique({
     where: { id: matchId },
-    include: { tournament: { select: { createdById: true } } },
+    include: { tournament: { select: { createdById: true, isSystem: true } } },
   })
   if (!match)              return { success: false, error: 'Match not found.' }
+  if (match.tournament.isSystem) return { success: false, error: RANKED_LOCKED }
   if (match.status !== 'ACTIVE') return { success: false, error: 'Match is not active.' }
 
   const newValue = match.cubeValue * 2
@@ -798,111 +713,8 @@ export async function declineDouble(
   const parsed = declineDoubleSchema.safeParse(data)
   if (!parsed.success) return { success: false, error: parsed.error.errors[0].message }
 
-  const { matchId, offererId } = parsed.data
-
-  const match = await db.match.findUnique({
-    where:   { id: matchId },
-    include: { tournament: { select: { pointsPerWin: true, createdById: true } } },
-  })
-  if (!match)              return { success: false, error: 'Match not found.' }
-  if (match.status !== 'ACTIVE') return { success: false, error: 'Match is not active.' }
-  if (!match.player1Id || !match.player2Id) {
-    return { success: false, error: 'This match is still waiting for both players.' }
-  }
-
-  if (offererId !== match.player1Id && offererId !== match.player2Id) {
-    return { success: false, error: 'Invalid player.' }
-  }
-
-  // Auth: only a player in this match, organizer, or admin
-  if (user.role !== 'ADMIN' && user.role !== 'TOURNAMENT_MANAGER') {
-    const userMember = await db.tournamentMember.findFirst({
-      where: { tournamentId: match.tournamentId, playerId: user.id },
-    })
-    const isPlayer    = userMember && (userMember.id === match.player1Id || userMember.id === match.player2Id)
-    const isOrganizer = userMember?.memberRole === 'ORGANIZER' || match.tournament.createdById === user.id
-    if (!isPlayer && !isOrganizer) {
-      return { success: false, error: 'You are not authorized to act on this match.' }
-    }
-  }
-
-  // Winner = the player who offered the double
-  const winnerId    = offererId
-  const loserId     = offererId === match.player1Id ? match.player2Id : match.player1Id
-  const pointsAwarded = match.cubeValue    // NORMAL × current value (no multiplier for a concession)
-  const gameNumber  = await db.matchGame.count({ where: { matchId } }) + 1
-
-  const isP1Win    = winnerId === match.player1Id
-  const newP1Score = match.player1Score + (isP1Win ? pointsAwarded : 0)
-  const newP2Score = match.player2Score + (isP1Win ? 0 : pointsAwarded)
-  const matchComplete = newP1Score >= match.targetScore || newP2Score >= match.targetScore
-  const matchWinnerId = matchComplete ? winnerId : null
-  const matchLoserId  = matchComplete ? loserId  : null
-
-  if (matchComplete) {
-    await db.$transaction([
-      db.matchGame.create({
-        data: {
-          matchId, gameNumber, winnerId, loserId,
-          cubeValue: match.cubeValue,
-          gameType:  'NORMAL',
-          pointsAwarded,
-        },
-      }),
-      db.match.update({
-        where: { id: matchId },
-        data:  {
-          player1Score: newP1Score,
-          player2Score: newP2Score,
-          status:       'COMPLETED',
-          winnerId:     matchWinnerId,
-          completedAt:  new Date(),
-          duration:     match.startedAt
-            ? Math.round((Date.now() - match.startedAt.getTime()) / 1000)
-            : null,
-          cubeValue:   1,
-          cubeOwnerId: null,
-        },
-      }),
-      db.tournamentMember.update({
-        where: { id: matchWinnerId! },
-        data:  { wins: { increment: 1 }, points: { increment: match.tournament.pointsPerWin } },
-      }),
-      db.tournamentMember.update({
-        where: { id: matchLoserId! },
-        data:  { losses: { increment: 1 } },
-      }),
-    ])
-  } else {
-    await db.$transaction([
-      db.matchGame.create({
-        data: {
-          matchId, gameNumber, winnerId, loserId,
-          cubeValue: match.cubeValue,
-          gameType:  'NORMAL',
-          pointsAwarded,
-        },
-      }),
-      db.match.update({
-        where: { id: matchId },
-        data:  {
-          player1Score: newP1Score,
-          player2Score: newP2Score,
-          cubeValue:    1,
-          cubeOwnerId:  null,
-        },
-      }),
-    ])
-  }
-
-  revalidatePath(`/tournaments/${match.tournamentId}/matches/${matchId}`)
-  if (matchComplete) {
-    revalidatePath(`/tournaments/${match.tournamentId}/matches`)
-    await advanceBracketWinner(matchId)   // bracket: push winner into next match (no-op otherwise)
-    await applyEloIfRated(matchId)        // ranked rating update (no-op outside the Friendly Matches tournament)
-  }
-  revalidatePath(`/tournaments/${match.tournamentId}/standings`)
-  return { success: true, data: { matchComplete, winnerId: matchWinnerId } }
+  // The player who offered wins the game at the cube value before the double.
+  return scoreGame(user, parsed.data.matchId, parsed.data.offererId, 'NORMAL')
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -916,9 +728,10 @@ export async function undoLastGame(
 
   const match = await db.match.findUnique({
     where: { id: matchId },
-    include: { tournament: { select: { createdById: true } } },
+    include: { tournament: { select: { createdById: true, isSystem: true } } },
   })
   if (!match) return { success: false, error: 'Match not found.' }
+  if (match.tournament.isSystem) return { success: false, error: RANKED_LOCKED }
   if (match.status === 'COMPLETED') return { success: false, error: 'Cannot undo a completed match.' }
 
   // Auth: only a player in this match, organizer, or admin
@@ -977,7 +790,7 @@ export async function finalizeMatch(
 
   const match = await db.match.findUnique({
     where: { id: matchId },
-    include: { tournament: { select: { createdById: true } } },
+    include: { tournament: { select: { createdById: true, isSystem: true } } },
   })
   if (!match) return { success: false, error: 'Match not found.' }
 
@@ -1026,9 +839,10 @@ export async function updateMatchTargetScore(
 
   const match = await db.match.findUnique({
     where:  { id: matchId },
-    select: { tournamentId: true, status: true, player1Score: true, player2Score: true },
+    select: { tournamentId: true, status: true, player1Score: true, player2Score: true, tournament: { select: { isSystem: true } } },
   })
   if (!match) return { success: false, error: 'Match not found.' }
+  if (match.tournament.isSystem) return { success: false, error: RANKED_LOCKED }
   if (match.status === 'COMPLETED') {
     return { success: false, error: 'Completed matches cannot be edited.' }
   }
@@ -1058,9 +872,10 @@ export async function deleteMatch(matchId: string): Promise<ActionResult> {
 
   const match = await db.match.findUnique({
     where: { id: matchId },
-    select: { tournamentId: true, status: true },
+    select: { tournamentId: true, status: true, tournament: { select: { isSystem: true } } },
   })
   if (!match) return { success: false, error: 'Match not found.' }
+  if (match.tournament.isSystem && user.role !== 'ADMIN') return { success: false, error: RANKED_LOCKED }
 
   if (user.role !== 'ADMIN' && user.role !== 'TOURNAMENT_MANAGER') {
     const tournament = await db.tournament.findUnique({
@@ -1072,7 +887,11 @@ export async function deleteMatch(matchId: string): Promise<ActionResult> {
     if (!isOrganizer) return { success: false, error: 'You do not have permission to delete this match.' }
   }
 
-  await db.match.delete({ where: { id: matchId } })
+  // Deleting a finished match must also take its win/loss back out of the standings.
+  await db.$transaction(async tx => {
+    await tx.match.delete({ where: { id: matchId } })
+    if (match.status === 'COMPLETED') await rebuildStandings(tx, match.tournamentId)
+  }, { timeout: 20_000, maxWait: 10_000 })
 
   revalidatePath(`/tournaments/${match.tournamentId}/matches`)
   revalidatePath(`/tournaments/${match.tournamentId}`)
@@ -1191,7 +1010,7 @@ export interface SuggestedMatch {
 }
 
 export async function getSuggestedMatches(tournamentId: string): Promise<SuggestedMatch[]> {
-  await requireSessionUser()
+  await getTournamentWithMembers(tournamentId) // enforces private-tournament access
 
   const [memberRows, matchRows] = await Promise.all([
     db.tournamentMember.findMany({
@@ -1336,15 +1155,36 @@ export async function abandonMatch(matchId: string): Promise<ActionResult> {
 
   const match = await db.match.findUnique({
     where:  { id: matchId },
-    select: { status: true, tournamentId: true, recordedById: true },
+    select: {
+      status: true, tournamentId: true, recordedById: true,
+      tournament: { select: { isSystem: true } },
+      player1:    { select: { playerId: true } },
+      player2:    { select: { playerId: true } },
+      liveGame:   { select: { gameNumber: true, currentPlayer: true, player1Color: true, updatedAt: true, createdAt: true } },
+    },
   })
   if (!match) return { success: false, error: 'Match not found.' }
   if (match.status === 'COMPLETED') {
     return { success: false, error: 'Completed matches cannot be abandoned.' }
   }
 
-  if (match.recordedById !== user.id && user.role !== 'ADMIN') {
+  const isParticipant = match.player1?.playerId === user.id || match.player2?.playerId === user.id
+  if (match.recordedById !== user.id && !(match.tournament.isSystem && isParticipant) && user.role !== 'ADMIN') {
     return { success: false, error: 'Only the match creator or an admin can abandon this match.' }
+  }
+
+  // A ranked match can't be deleted to dodge a loss: once play has begun it can
+  // only be resigned, unless the opponent has left it on their turn for a week.
+  const live = match.liveGame
+  if (match.tournament.isSystem && live && user.role !== 'ADMIN') {
+    const started  = live.gameNumber > 1 || live.updatedAt.getTime() - live.createdAt.getTime() > 1000
+    const myColor  = match.player1?.playerId === user.id
+      ? live.player1Color
+      : live.player1Color === 'white' ? 'black' : 'white'
+    const deserted = live.currentPlayer !== myColor && Date.now() - live.updatedAt.getTime() > 7 * 86_400_000
+    if (started && !deserted) {
+      return { success: false, error: 'This ranked match has started. Open the live board to finish or resign it.' }
+    }
   }
 
   // Delete the match (cascades match games)

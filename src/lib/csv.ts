@@ -7,7 +7,9 @@
 
 /** Escape a single cell value per RFC 4180. */
 function cell(value: string | number | null | undefined): string {
-  const s = String(value ?? '')
+  let s = String(value ?? '')
+  // Names are user input: stop spreadsheets from running them as formulas.
+  if (typeof value === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`
   // Wrap in quotes if the value contains commas, quotes, or newlines
   if (s.includes(',') || s.includes('"') || s.includes('\n')) {
     return `"${s.replace(/"/g, '""')}"`

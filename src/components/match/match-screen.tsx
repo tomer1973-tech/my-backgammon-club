@@ -273,7 +273,7 @@ export function MatchScreen({ initialMatch, initialLikeData, canCorrect = false 
           )}
 
           {/* Doubling cube — only show during active match */}
-          {isActive && (
+          {isActive && !match.isRanked && (
             <div className="rounded-xl border border-line bg-surface-raised p-4">
               <h3 className="mb-3 text-center text-xs font-semibold uppercase tracking-wider text-ink-subtle">
                 Doubling Cube
@@ -294,7 +294,12 @@ export function MatchScreen({ initialMatch, initialLikeData, canCorrect = false 
 
         <div className="flex flex-col gap-3 flex-1 min-w-0">
           {/* Record game panel — only during active match */}
-          {isActive && (
+          {isActive && match.isRanked && (
+            <p className="rounded-xl border border-line bg-surface-raised p-4 text-sm text-ink-muted">
+              Ranked matches are scored automatically on the live board, so both ratings stay fair.
+            </p>
+          )}
+          {isActive && !match.isRanked && (
             <RecordGamePanel
               matchId={match.id}
               player1Id={match.player1Id!}

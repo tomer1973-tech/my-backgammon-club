@@ -7,7 +7,8 @@ import { maskEmail } from '@/lib/privacy'
  */
 
 import { db }              from '@/lib/db'
-import { getSessionUser }  from '@/lib/session'
+import { requireSessionUser } from '@/lib/session'
+import { visibleTournamentWhere } from '@/lib/access'
 import type { ActionResult } from '@/types'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -65,7 +66,7 @@ export interface FollowListItem {
 export async function getPlayerProfile(
   playerId: string,
 ): Promise<PublicPlayerProfile | null> {
-  const me = await getSessionUser()
+  const me = await requireSessionUser()
 
   const player = await db.player.findUnique({
     where:  { id: playerId },
@@ -105,16 +106,20 @@ export async function getPlayerProfile(
   const isFriend     = me ? (isFollowing && followingIds.includes(me.id)) : false
   const followRequestSent = me ? (player.followRequestsReceived?.length ?? 0) > 0 : false
 
+  // Private profiles share their bio and match history with followers only.
+  const canSeeDetails = !player.isPrivate || isFollowing || me.id === player.id || me.role === 'ADMIN'
+
   // Recent matches
   const memberIds = (await db.tournamentMember.findMany({
     where:  { playerId },
     select: { id: true },
   })).map(m => m.id)
 
-  const recentMatchRows = memberIds.length > 0
+  const recentMatchRows = canSeeDetails && memberIds.length > 0
     ? await db.match.findMany({
         where: {
           status: 'COMPLETED',
+          tournament: visibleTournamentWhere(me),
           OR: [{ player1Id: { in: memberIds } }, { player2Id: { in: memberIds } }],
         },
         select: {
@@ -160,7 +165,7 @@ export async function getPlayerProfile(
     name:             player.name,
     email:            me && (me.role === 'ADMIN' || me.id === player.id) ? player.email : maskEmail(player.email),
     avatarUrl:        player.avatarUrl,
-    bio:              player.bio,
+    bio:              canSeeDetails ? player.bio : null,
     isPrivate:        player.isPrivate,
     role:             player.role,
     joinedAt:         player.createdAt,
@@ -180,30 +185,34 @@ export async function getPlayerProfile(
 }
 
 export async function getFollowersList(playerId: string): Promise<FollowListItem[]> {
-  const me = await getSessionUser()
+  const me = await requireSessionUser()
 
   const follows = await db.follow.findMany({
     where:   { followingId: playerId },
-    select:  { follower: { select: { id: true, name: true, avatarUrl: true, following: { select: { followingId: true } } } } },
+    select:  { follower: { select: {
+      id: true, name: true, avatarUrl: true,
+      following: { where: { followingId: me.id }, select: { id: true } },
+      followers: { where: { followerId: me.id }, select: { id: true } },
+    } } },
     orderBy: { createdAt: 'desc' },
   })
 
   return follows.map(f => {
     const p          = f.follower
-    const myFollowingIds = me ? (p.following.map(x => x.followingId)) : []
-    const iFollowThem = me ? p.following.some(x => x.followingId === me.id) : false
+    const iFollowThem  = p.followers.length > 0
+    const theyFollowMe = p.following.length > 0
     return {
       id:          p.id,
       name:        p.name,
       avatarUrl:   p.avatarUrl,
       isFollowing: iFollowThem,
-      isFriend:    me ? (iFollowThem && follows.some(x => x.follower.id === me.id && playerId === p.id)) : false,
+      isFriend:    iFollowThem && theyFollowMe,
     }
   })
 }
 
 export async function getFollowingList(playerId: string): Promise<FollowListItem[]> {
-  const me = await getSessionUser()
+  const me = await requireSessionUser()
 
   const follows = await db.follow.findMany({
     where:   { followerId: playerId },
@@ -240,7 +249,6 @@ export async function getFollowingList(playerId: string): Promise<FollowListItem
 
 // ── Update profile (bio + privacy) ───────────────────────────────────────────
 
-import { requireSessionUser } from '@/lib/session'
 import { revalidatePath }     from 'next/cache'
 
 export async function updateProfileDetails(

@@ -2,7 +2,7 @@
 
 /**
  * Direct messages — simple 1-on-1 text messages between any two players.
- * No blocking/rate-limiting yet; intentionally minimal.
+ * Limited to 20 a minute per sender; no blocking yet.
  */
 
 import { db }                 from '@/lib/db'
@@ -10,6 +10,7 @@ import { requireSessionUser } from '@/lib/session'
 import type { ActionResult }  from '@/types'
 
 const MAX_BODY_LENGTH = 1000
+const MAX_PER_MINUTE  = 20
 
 export async function sendMessage(toPlayerId: string, body: string): Promise<ActionResult<{ id: string }>> {
   const user = await requireSessionUser()
@@ -22,6 +23,11 @@ export async function sendMessage(toPlayerId: string, body: string): Promise<Act
   const target = await db.player.findUnique({ where: { id: toPlayerId }, select: { id: true, isSuspended: true } })
   if (!target) return { success: false, error: 'Player not found.' }
   if (target.isSuspended) return { success: false, error: 'This player is suspended.' }
+
+  const recent = await db.message.count({
+    where: { fromId: user.id, createdAt: { gte: new Date(Date.now() - 60_000) } },
+  })
+  if (recent >= MAX_PER_MINUTE) return { success: false, error: "You're sending messages too fast. Wait a minute and try again." }
 
   const message = await db.message.create({
     data: { fromId: user.id, toId: toPlayerId, body: trimmed },
@@ -47,9 +53,10 @@ export async function getConversation(otherPlayerId: string): Promise<Conversati
         { fromId: otherPlayerId, toId: user.id },
       ],
     },
-    orderBy: { createdAt: 'asc' },
+    orderBy: { createdAt: 'desc' },
     take: 200,
   })
+  rows.reverse() // newest 200, shown oldest first
 
   // Mark incoming messages as read.
   await db.message.updateMany({

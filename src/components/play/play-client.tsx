@@ -107,12 +107,11 @@ export function PlayClient({ currentUser }: { currentUser: SessionUser | null })
         if (!g) return g
         const board = g.boardHistory[g.boardHistory.length - 1]
         const next  = opponent(g.currentPlayer)
-        const dice  = rollDice()
         return {
           boardHistory:   [board],
           currentPlayer:  next,
-          dice,
-          legalSequences: getLegalSequences(board, next, dice),
+          dice:           null,
+          legalSequences: [],
           movesPlayed:    [],
           cube:           g.cube,
           doubleOffer:    null,
@@ -203,17 +202,22 @@ export function PlayClient({ currentUser }: { currentUser: SessionUser | null })
     })
   }
 
+  function roll() {
+    if (!game || game.dice || game.doubleOffer) return
+    const dice = rollDice()
+    setGame({ ...game, dice, legalSequences: getLegalSequences(liveBoard, game.currentPlayer, dice) })
+  }
+
   function endTurn() {
     if (!game) return
     const board = liveBoard
     const next  = opponent(game.currentPlayer)
-    const dice  = rollDice()
     setHint(null)
     setGame({
       boardHistory:   [board],
       currentPlayer:  next,
-      dice,
-      legalSequences: getLegalSequences(board, next, dice),
+      dice:           null, // the next player rolls, or doubles first
+      legalSequences: [],
       movesPlayed:    [],
       cube:           game.cube,
       doubleOffer:    null,
@@ -346,7 +350,7 @@ export function PlayClient({ currentUser }: { currentUser: SessionUser | null })
         <BackgammonBoard
           board={liveBoard}
           perspective="white"
-          toMove={turnDone || noLegalMoves ? null : game.currentPlayer}
+          toMove={!game.dice || turnDone || noLegalMoves ? null : game.currentPlayer}
           dice={game.dice}
           legalSequences={game.legalSequences}
           movesPlayed={game.movesPlayed}
@@ -368,7 +372,7 @@ export function PlayClient({ currentUser }: { currentUser: SessionUser | null })
               <p className="text-xl font-black text-gold tracking-tight mt-1" style={{ textShadow: '0 0 20px hsl(var(--gold)/0.6)' }}>
                 {showTurnBanner}&apos;s turn!
               </p>
-              <p className="text-xs text-ink-muted">Pass the device and tap a checker</p>
+              <p className="text-xs text-ink-muted">Pass the device, then roll</p>
             </div>
           </div>
         )}
@@ -406,17 +410,24 @@ export function PlayClient({ currentUser }: { currentUser: SessionUser | null })
         </Button>
 
         {(game.cube.owner === null || game.cube.owner === game.currentPlayer)
-          && game.movesPlayed.length === 0 && !game.doubleOffer && (
+          && !game.dice && !game.doubleOffer && game.cube.value < 64 && (
           <Button onClick={offerDouble} variant="ghost" size="sm" className="gap-1.5 text-ink-subtle">
             Double ({game.cube.value}→{game.cube.value * 2})
           </Button>
         )}
 
-        <Button onClick={endTurn} disabled={!turnDone && !noLegalMoves}
-          size="sm" className="ml-auto gap-1.5 min-w-[120px]">
-          {names[opponent(game.currentPlayer)]}&apos;s turn
-          <ChevronLeft className="h-3.5 w-3.5 rotate-180" />
-        </Button>
+        {!game.dice ? (
+          <Button onClick={roll} disabled={!!game.doubleOffer} size="sm" className="ml-auto gap-1.5 min-w-[120px]">
+            <Dices className="h-3.5 w-3.5" />
+            Roll dice
+          </Button>
+        ) : (
+          <Button onClick={endTurn} disabled={!turnDone && !noLegalMoves}
+            size="sm" className="ml-auto gap-1.5 min-w-[120px]">
+            {names[opponent(game.currentPlayer)]}&apos;s turn
+            <ChevronLeft className="h-3.5 w-3.5 rotate-180" />
+          </Button>
+        )}
       </div>
 
       {/* Double offer dialog */}

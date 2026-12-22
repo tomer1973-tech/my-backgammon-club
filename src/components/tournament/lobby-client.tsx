@@ -7,7 +7,7 @@ import {
   Plus, LogIn, Search, Trophy, ChevronRight,
   Settings, Bot, UserPlus2,
   ChevronDown, Globe, Zap,
-  RotateCcw, Sparkles, CalendarDays, Clock,
+  RotateCcw, Sparkles, CalendarDays, Clock, GraduationCap,
 } from 'lucide-react'
 import { Button }              from '@/components/ui/button'
 import { Input }               from '@/components/ui/input'
@@ -20,7 +20,6 @@ import { MatchmakingWidget }   from '@/components/lobby/matchmaking-widget'
 import { archiveTournament }   from '@/actions/tournament'
 import { cn }                  from '@/lib/utils'
 import type { Tournament, SessionUser } from '@/types'
-import { TOURNAMENT_STATUS_LABEL } from '@/types'
 import type { LobbyHeader, LobbyRecentMatch } from '@/actions/stats'
 
 type FilterKey = 'all' | 'mine' | 'active' | 'discover'
@@ -170,14 +169,14 @@ export function LobbyClient({ initialTournaments, currentUser, header }: LobbyCl
       {/* ── Hero: Ready to play?  +  Your Standing (desktop) ────────────── */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.6fr_1fr]">
         <div className="gloss rounded-2xl p-6 text-center lg:text-left lg:flex lg:flex-col lg:justify-center lg:px-8">
-          <p className="font-display text-xl font-semibold text-ink lg:text-2xl">Ready to play?</p>
-          <p className="mt-1 text-sm text-ink/80">Pick who's across the board</p>
+          <p className="font-display text-xl font-semibold text-[#2b2118] lg:text-2xl">Ready to play?</p>
+          <p className="mt-1 text-sm text-[#2b2118]">Pick who's across the board</p>
           <div className="lg:flex lg:gap-3">
             <button
               type="button"
               onClick={() => setQuickMatchOpen(true)}
               className="mt-4 flex h-12 w-full items-center justify-center gap-2 rounded-2xl
-                bg-ink text-base font-bold text-surface-elevated
+                bg-[#2b2118] text-base font-bold text-[#fbf0dc]
                 shadow-md transition-all hover:brightness-110 active:scale-[0.98]
                 lg:w-auto lg:px-7"
             >
@@ -185,7 +184,7 @@ export function LobbyClient({ initialTournaments, currentUser, header }: LobbyCl
               Start a Game
             </button>
           </div>
-          <p className="mt-2.5 text-xs text-ink/70">
+          <p className="mt-2.5 text-xs text-[#2b2118]">
             Choose an opponent, set the race, and you're playing
           </p>
         </div>
@@ -241,7 +240,7 @@ export function LobbyClient({ initialTournaments, currentUser, header }: LobbyCl
                       onClick={() => openRematch(key)}
                       aria-expanded={picking}
                       className="gloss flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-2
-                        text-xs font-bold text-ink transition-transform active:scale-95"
+                        text-xs font-bold text-[#2b2118] transition-transform active:scale-95"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       Rematch
@@ -285,16 +284,15 @@ export function LobbyClient({ initialTournaments, currentUser, header }: LobbyCl
       <div className="flex flex-col gap-2.5 lg:hidden">
         <SectionLabel>Other Ways to Play</SectionLabel>
         <div className="grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            onClick={() => setQuickMatchOpen(true)}
+          <Link
+            href="/players"
             className="flex flex-col items-center gap-1.5 rounded-2xl border border-line
               bg-surface-raised py-4 text-center shadow-sm transition-all
               active:scale-[0.97] hover:border-gold/30"
           >
-            <UserPlus2 className="h-5 w-5 text-gold" />
-            <span className="font-display text-sm font-semibold text-ink">Someone New</span>
-          </button>
+            <Globe className="h-5 w-5 text-silver" />
+            <span className="font-display text-sm font-semibold text-ink">Play online</span>
+          </Link>
           <Link
             href="/practice"
             className="flex flex-col items-center gap-1.5 rounded-2xl border border-line
@@ -303,6 +301,24 @@ export function LobbyClient({ initialTournaments, currentUser, header }: LobbyCl
           >
             <Bot className="h-5 w-5 text-jade" />
             <span className="font-display text-sm font-semibold text-ink">vs AI</span>
+          </Link>
+          <Link
+            href="/play"
+            className="flex flex-col items-center gap-1.5 rounded-2xl border border-line
+              bg-surface-raised py-4 text-center shadow-sm transition-all
+              active:scale-[0.97] hover:border-gold/30"
+          >
+            <UserPlus2 className="h-5 w-5 text-gold" />
+            <span className="font-display text-sm font-semibold text-ink">Same device</span>
+          </Link>
+          <Link
+            href="/lessons"
+            className="flex flex-col items-center gap-1.5 rounded-2xl border border-line
+              bg-surface-raised py-4 text-center shadow-sm transition-all
+              active:scale-[0.97] hover:border-gold/30"
+          >
+            <GraduationCap className="h-5 w-5 text-warning" />
+            <span className="font-display text-sm font-semibold text-ink">Lessons</span>
           </Link>
         </div>
       </div>
@@ -319,8 +335,8 @@ export function LobbyClient({ initialTournaments, currentUser, header }: LobbyCl
             bg="bg-jade/12" fg="text-jade" icon={<Bot className="h-[18px] w-[18px]" />}
           />
           <ModeTile
-            onClick={() => setQuickMatchOpen(true)}
-            label="Online" desc="Play someone from the club" meta="Pick an opponent"
+            onClick={() => router.push('/players')}
+            label="Online" desc="Invite someone from the club" meta="Pick an opponent"
             bg="bg-silver/12" fg="text-silver" icon={<Globe className="h-[18px] w-[18px]" />}
           />
           <ModeTile
@@ -335,37 +351,6 @@ export function LobbyClient({ initialTournaments, currentUser, header }: LobbyCl
           />
         </div>
       </div>
-
-      {/* Desktop tournaments snapshot */}
-      {tournaments.length > 0 && (
-        <div className="hidden rounded-2xl border border-line bg-surface-raised p-6 lg:block">
-          <div className="flex items-center justify-between">
-            <p className="font-display text-base font-semibold text-ink">Tournaments</p>
-            <span className="text-xs text-ink-subtle">{tournaments.length} joined</span>
-          </div>
-          <div className="mt-3.5 flex flex-col divide-y divide-line overflow-hidden rounded-xl border border-line">
-            {tournaments.slice(0, 3).map(t => (
-              <Link
-                key={t.id}
-                href={`/tournaments/${t.id}`}
-                className="flex items-center justify-between bg-surface-canvas px-3.5 py-2.5 text-sm hover:bg-surface-elevated/60 transition-colors"
-              >
-                <span className="truncate font-medium text-ink">{t.name}</span>
-                <span className={cn(
-                  'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide',
-                  t.status === 'ACTIVE' ? 'bg-win/15 text-win'
-                  : t.status === 'DRAFT' ? 'bg-silver/15 text-silver'
-                  : 'bg-surface-muted text-ink-subtle',
-                )}>
-                  {t.status === 'ACTIVE' ? 'Live' : t.status === 'DRAFT' ? 'Draft' : TOURNAMENT_STATUS_LABEL[t.status]}
-                </span>
-              </Link>
-            ))}
-          </div>
-        </div>
-      )}
-
-
 
       {/* ── Daily challenge / ranked matchmaking ─────────────────────── */}
       {currentUser && <MatchmakingWidget />}

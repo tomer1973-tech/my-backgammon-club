@@ -32,14 +32,16 @@ export function MatchmakingWidget() {
         setRating(res.data.rating)
         if (res.data.state === 'waiting') { setSearching(true); startPolling() }
       }
-    })
+    }).catch(() => {})
     return () => { if (intervalRef.current) clearInterval(intervalRef.current) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   function startPolling() {
+    if (intervalRef.current) clearInterval(intervalRef.current)
     intervalRef.current = setInterval(async () => {
-      const res = await pollMatchmaking()
+      let res
+      try { res = await pollMatchmaking() } catch { return } // retry on the next tick
       if (!res.success) { setError(res.error); return }
       if (res.data.state === 'matched' && res.data.tournamentId && res.data.matchId) {
         if (intervalRef.current) clearInterval(intervalRef.current)

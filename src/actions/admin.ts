@@ -150,15 +150,24 @@ export async function adminDeletePlayer(playerId: string): Promise<ActionResult>
     return { success: false, error: 'You cannot delete your own account.' }
   }
 
-  // Remove auth + player in cascade order
-  // 1. Null out playerId on tournament memberships (preserves game history as guests)
-  await db.tournamentMember.updateMany({
-    where: { playerId },
-    data:  { playerId: null, guestName: 'Deleted user' },
-  })
-
-  // 2. Delete the player record (cascades Follow, MatchLike, FriendGroup, etc.)
-  await db.player.delete({ where: { id: playerId } })
+  // All or nothing. Matches, games and tournaments this player created are
+  // required to have an owner, so they pass to the admin doing the delete;
+  // past results stay, credited to "Deleted user".
+  try {
+    await db.$transaction(async tx => {
+      await tx.tournamentMember.updateMany({
+        where: { playerId },
+        data:  { playerId: null, guestName: 'Deleted user' },
+      })
+      await tx.match.updateMany({ where: { recordedById: playerId }, data: { recordedById: admin.id } })
+      await tx.game.updateMany({ where: { recordedById: playerId }, data: { recordedById: admin.id } })
+      await tx.tournament.updateMany({ where: { createdById: playerId }, data: { createdById: admin.id } })
+      await tx.player.delete({ where: { id: playerId } })
+    }, { timeout: 20_000, maxWait: 10_000 })
+  } catch (err) {
+    console.error('[admin/deletePlayer]', err)
+    return { success: false, error: 'Could not delete this player. Nothing was changed.' }
+  }
 
   revalidatePath('/admin')
   revalidatePath('/players')
@@ -208,9 +217,10 @@ export interface LeaderboardEntry {
 }
 
 export async function getLeaderboard(limit = 10): Promise<LeaderboardEntry[]> {
+  await requireSessionUser()
   const rows = await db.tournamentMember.groupBy({
     by:      ['playerId'],
-    where:   { playerId: { not: null } },
+    where:   { playerId: { not: null }, tournament: { deletedAt: null, isSystem: false } },
     _sum:    { wins: true, losses: true, points: true },
     orderBy: { _sum: { wins: 'desc' } },
     take:    limit,
@@ -246,6 +256,7 @@ export interface RatedLeaderboardEntry {
 
 /** Ranked 1-on-1 leaderboard — sourced from Player.rating (challenges + matchmaking). */
 export async function getRatedLeaderboard(limit = 10): Promise<RatedLeaderboardEntry[]> {
+  await requireSessionUser()
   const players = await db.player.findMany({
     where:   { ratedGames: { gt: 0 } },
     orderBy: { rating: 'desc' },

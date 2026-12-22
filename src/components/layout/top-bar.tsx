@@ -1,6 +1,7 @@
 'use client'
 
 import { useTransition }  from 'react'
+import Link               from 'next/link'
 import { usePathname }    from 'next/navigation'
 import { LogOut }         from 'lucide-react'
 import { logout }         from '@/actions/auth'
@@ -45,11 +46,11 @@ export function TopBar({ user }: TopBarProps) {
       {/* Right: theme toggle + user pill + logout */}
       <div className="flex items-center gap-2 flex-shrink-0">
         <ThemeToggle compact />
-        <div className="flex items-center gap-2 rounded-full border border-line bg-surface-raised/60 pl-2 pr-3 py-1.5">
+        <Link href="/settings" aria-label="Settings" className="flex items-center gap-2 rounded-full border border-line bg-surface-raised/60 pl-2 pr-3 py-1.5">
           <Avatar name={user.name} src={user.avatarUrl} size="sm"
             className="ring-1 ring-gold/25 ring-offset-1 ring-offset-surface-canvas" />
           <span className="text-[13px] font-semibold text-ink hidden xs:block">{firstName}</span>
-        </div>
+        </Link>
         <button
           onClick={handleLogout}
           disabled={isPending}

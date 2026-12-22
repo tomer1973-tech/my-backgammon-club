@@ -24,7 +24,7 @@ function SubmitButton() {
   )
 }
 
-export function LoginForm() {
+export function LoginForm({ next }: { next?: string }) {
   const [state, formAction] = useFormState(login, INITIAL_STATE)
   const [showPhone, setShowPhone] = useState(false)
 
@@ -64,6 +64,7 @@ export function LoginForm() {
 
       {/* Email / password form */}
       <form action={formAction} className="space-y-4">
+        {next && <input type="hidden" name="next" value={next} />}
         <Input
           name="email"
           type="email"

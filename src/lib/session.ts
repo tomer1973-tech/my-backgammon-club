@@ -43,11 +43,12 @@ export const getSessionUser = cache(async (): Promise<SessionUser | null> => {
 })
 
 /**
- * Same as getSessionUser but throws if not authenticated.
+ * Same as getSessionUser but throws if not authenticated or suspended.
  * Use in Server Actions that require authentication.
  */
 export async function requireSessionUser(): Promise<SessionUser> {
   const user = await getSessionUser()
   if (!user) throw new Error('Unauthorized')
+  if (user.isSuspended) throw new Error('Your account is suspended.')
   return user
 }

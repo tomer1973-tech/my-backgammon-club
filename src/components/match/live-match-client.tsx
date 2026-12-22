@@ -14,7 +14,7 @@
 import { useEffect, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { ChevronLeft, Undo2, Trophy, Wifi, WifiOff, X } from 'lucide-react'
+import { ChevronLeft, Undo2, Trophy, Wifi, WifiOff, X, Dices, Flag } from 'lucide-react'
 import type { RealtimeChannel } from '@supabase/supabase-js'
 import { createClient } from '@/lib/supabase/client'
 import { Button } from '@/components/ui/button'
@@ -25,6 +25,7 @@ import { VersusIntro } from '@/components/match/versus-intro'
 import { cn } from '@/lib/utils'
 import {
   applyLiveMove, endLiveTurn, undoLiveMove, offerLiveDouble, respondLiveDouble,
+  rollLiveDice, resignLiveGame,
   getOrCreateLiveGame, type LiveGameData,
 } from '@/actions/live-game'
 import {
@@ -53,8 +54,15 @@ function nextMovesEmpty(legalSequences: { moves: Move[] }[], movesPlayed: Move[]
   return true
 }
 
-export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchClientProps) {
+export function LiveMatchClient({ match, initialLiveGame, myColor: initialColor }: LiveMatchClientProps) {
+  const router = useRouter()
   const [game, setGame]   = useState(initialLiveGame)
+  // Colors swap every game, so this has to follow the current game.
+  const iAmPlayer1 = initialColor !== null && initialColor === initialLiveGame.player1Color
+  const myColor: Player | null = initialColor === null
+    ? null
+    : iAmPlayer1 ? game.player1Color : opponent(game.player1Color)
+  const [confirmResign, setConfirmResign] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [connected, setConnected] = useState(false)
   const [pending, startTransition] = useTransition()
@@ -89,6 +97,25 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [game.id])
 
+  // Safety net for a missed broadcast: while waiting on the other player, check now and then.
+  const waiting = game.status === 'PLAYING'
+    && (myColor === null || (game.doubleOffer ? game.doubleOffer === myColor : game.currentPlayer !== myColor))
+  useEffect(() => {
+    if (!waiting) return
+    const interval = setInterval(async () => {
+      try {
+        const res = await getOrCreateLiveGame(game.matchId)
+        if (res.success) setGame(res.data.liveGame)
+      } catch {
+        // Transient network hiccup — the next tick will retry.
+      }
+    }, 5000)
+    return () => clearInterval(interval)
+  }, [waiting, game.matchId])
+
+  // Pull the new match score once a game ends.
+  useEffect(() => { if (game.status === 'FINISHED') router.refresh() }, [game.status, game.gameNumber, router])
+
   function broadcast(next: LiveGameData) {
     channelRef.current?.send({ type: 'broadcast', event: 'update', payload: { id: next.id } })
   }
@@ -108,7 +135,7 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
   const blackName = game.player1Color === 'white' ? match.player2Name : match.player1Name
 
   const legalSequences = game.status === 'PLAYING' && game.dice
-    ? getLegalSequences(game.board, game.currentPlayer, game.dice)
+    ? getLegalSequences(game.turnStartBoard, game.currentPlayer, game.dice)
     : []
   const noLegalMoves = game.dice !== null && legalSequences.length === 1 && legalSequences[0].moves.length === 0
   const turnDone = game.dice !== null && !noLegalMoves && nextMovesEmpty(legalSequences, game.movesPlayed)
@@ -117,6 +144,15 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
     && myColor !== null && myColor === game.currentPlayer
 
   // ── Action handlers ──────────────────────────────────────────────────────
+  const needsRoll = isMyTurn && game.dice === null
+
+  function handleRoll() {
+    startTransition(async () => applyResult(await rollLiveDice(game.id)))
+  }
+  function handleResign() {
+    setConfirmResign(false)
+    startTransition(async () => applyResult(await resignLiveGame(game.id)))
+  }
   function handleMove(move: Move) {
     startTransition(async () => applyResult(await applyLiveMove(game.id, move)))
   }
@@ -134,7 +170,7 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
   }
   function handleNextGame() {
     startTransition(async () => {
-      const res = await getOrCreateLiveGame(match.id)
+      const res = await getOrCreateLiveGame(match.id, true)
       if (res.success) {
         setGame(res.data.liveGame)
         broadcast(res.data.liveGame)
@@ -229,7 +265,7 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
           {myColor === null
             ? `${game.currentPlayer === 'white' ? whiteName : blackName} to move (spectating)`
             : isMyTurn
-              ? 'Your move'
+              ? (needsRoll ? 'Your turn: roll, or double first' : 'Your move')
               : game.doubleOffer
                 ? 'Double offered'
                 : `Waiting for ${game.currentPlayer === 'white' ? whiteName : blackName}…`}
@@ -242,7 +278,7 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
       <BackgammonBoard
         board={game.board}
         perspective={myColor ?? game.player1Color}
-        toMove={isMyTurn && !turnDone && !noLegalMoves ? myColor : null}
+        toMove={isMyTurn && !needsRoll && !turnDone && !noLegalMoves ? myColor : null}
         dice={game.dice}
         legalSequences={legalSequences}
         movesPlayed={game.movesPlayed}
@@ -272,23 +308,50 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
             Undo
           </Button>
 
-          {isMyTurn && (game.cubeOwner === null || game.cubeOwner === myColor)
-            && game.movesPlayed.length === 0 && game.cubeValue < 64 && (
+          {needsRoll && (game.cubeOwner === null || game.cubeOwner === myColor)
+            && game.cubeValue < 64 && (
             <Button onClick={handleOfferDouble} variant="secondary" disabled={pending} className="gap-2">
               Double ({game.cubeValue} → {game.cubeValue * 2})
             </Button>
           )}
 
           <Button
-            onClick={handleEndTurn}
-            disabled={!isMyTurn || pending || (!turnDone && !noLegalMoves)}
-            className="ml-auto gap-2"
+            onClick={() => setConfirmResign(true)}
+            variant="ghost"
+            disabled={pending}
+            className="gap-2 text-ink-muted"
           >
-            End turn
-            <ChevronLeft className="h-4 w-4 rotate-180" />
+            <Flag className="h-4 w-4" />
+            Resign
           </Button>
+
+          {needsRoll ? (
+            <Button onClick={handleRoll} disabled={pending} className="ml-auto gap-2">
+              <Dices className="h-4 w-4" />
+              Roll dice
+            </Button>
+          ) : (
+            <Button
+              onClick={handleEndTurn}
+              disabled={!isMyTurn || pending || (!turnDone && !noLegalMoves)}
+              className="ml-auto gap-2"
+            >
+              End turn
+              <ChevronLeft className="h-4 w-4 rotate-180" />
+            </Button>
+          )}
         </div>
       )}
+
+      <Dialog open={confirmResign} onClose={() => setConfirmResign(false)} title="Resign this game?">
+        <p className="text-sm text-ink-muted">
+          Your opponent gets {game.cubeValue} point{game.cubeValue === 1 ? '' : 's'}. The match continues if nobody has reached {match.targetScore}.
+        </p>
+        <DialogFooter>
+          <Button variant="secondary" onClick={() => setConfirmResign(false)}>Keep playing</Button>
+          <Button onClick={handleResign} disabled={pending}>Resign game</Button>
+        </DialogFooter>
+      </Dialog>
 
       {/* Double offer dialog */}
       <Dialog
@@ -314,7 +377,8 @@ export function LiveMatchClient({ match, initialLiveGame, myColor }: LiveMatchCl
         ) : (
           <>
             <p className="text-sm text-ink-muted">
-              You offered to double to <span className="font-bold text-gold">{game.cubeValue * 2}</span>.{' '}
+              {myColor === null ? `${game.doubleOffer === 'white' ? whiteName : blackName} offered to double to ` : 'You offered to double to '}
+              <span className="font-bold text-gold">{game.cubeValue * 2}</span>.{' '}
               Waiting for {game.doubleOffer === 'white' ? blackName : whiteName}…
             </p>
             <DialogFooter>

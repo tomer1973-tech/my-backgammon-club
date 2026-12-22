@@ -41,7 +41,7 @@ export function ThreadView({ targetId, targetName, targetAvatar, initialMessages
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ block: 'end' })
-  }, [messages.length])
+  }, [messages[messages.length - 1]?.id])
 
   useEffect(() => {
     const interval = setInterval(async () => {

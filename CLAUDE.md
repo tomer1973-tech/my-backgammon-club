@@ -94,6 +94,9 @@ Supabase Auth (email/password + Google/Apple OAuth), session JWT in an httpOnly 
 
 - An old DB password exists in git history (from `DEPLOYMENT.md`); it was rotated 2026-10 and is dead. Never put real credentials in docs.
 - **RLS is enabled on every `public` table with no policies**, and `anon`/`authenticated` have no table grants, so the Supabase REST API exposes nothing. Prisma connects as the table owner and bypasses RLS. After `db push` creates a new table, run `alter table public."x" enable row level security`.
+- **Every export of a `'use server'` file is a public endpoint.** Unchecked helpers belong in `src/lib` (e.g. `lib/match-engine.ts`, `lib/standings.ts`), and reads of tournament data must go through `lib/access.ts` or `getTournamentWithMembers`.
+- Ranked (`isSystem`) matches are scored only by `actions/live-game.ts`; the manual scoring actions refuse them.
+- Live game turns are roll-or-double → move → end. `dice === null` means "not rolled yet". Generate legal sequences from `turnStartBoard`, never from `board`, or the second move of a turn is wrongly refused.
 - Realtime broadcast payloads are unauthenticated — clients must treat them only as a cue to refetch via a Server Action, never as state.
 - Never return other users' emails; use `maskEmail` from `lib/privacy.ts` unless the viewer is ADMIN or the owner. Email search is exact-match only.
 - `ARCHITECTURE.md` describes an early, since-changed plan (phone+PIN auth, no realtime) — it's a historical planning doc, not current behavior. `Project Summary.md` is the more up-to-date feature/architecture overview; this file supersedes both for anything they disagree on.

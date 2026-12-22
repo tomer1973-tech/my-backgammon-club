@@ -14,6 +14,7 @@
 
 import { revalidatePath }            from 'next/cache'
 import { redirect }                  from 'next/navigation'
+import { randomBytes }               from 'crypto'
 import { db }                        from '@/lib/db'
 import { requireSessionUser }        from '@/lib/session'
 import {
@@ -33,7 +34,9 @@ import type { ActionResult, Tournament, TournamentWithMembers } from '@/types'
 
 /** Generates a random 6-character alphanumeric join code. */
 function generateCode(): string {
-  return Math.random().toString(36).slice(2, 8).toUpperCase()
+  // Join codes open private tournaments, so they must not be predictable.
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' // 32 symbols, no look-alikes
+  return Array.from(randomBytes(6), b => chars[b % 32]).join('')
 }
 
 /** Ensures a unique code by retrying on collisions (rare). */

@@ -64,7 +64,11 @@ export async function middleware(request: NextRequest) {
     pathname === '/forgot-password' ||
     pathname === '/verify-email'
 
-  if (isAuthPage && isAuthed) {
+  // Signed in but blocked: show the notice instead of bouncing between / and /login forever.
+  const isBlockedNotice = pathname === '/login' &&
+    (request.nextUrl.searchParams.has('suspended') || request.nextUrl.searchParams.has('noprofile'))
+
+  if (isAuthPage && isAuthed && !isBlockedNotice) {
     return NextResponse.redirect(new URL('/', request.url))
   }
 

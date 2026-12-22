@@ -137,7 +137,7 @@ export async function getMyDetailedStats(): Promise<MyDetailedStats> {
   const user = await requireSessionUser()
 
   const myMemberships = await db.tournamentMember.findMany({
-    where:  { playerId: user.id },
+    where:  { playerId: user.id, tournament: { deletedAt: null } }, // same rule as getMyStats
     select: { id: true, points: true },
   })
   const myMemberIds = new Set(myMemberships.map(m => m.id))
@@ -317,6 +317,7 @@ export async function getAllPlayers(): Promise<PlayerRow[]> {
       rating:    true,
       ratedGames: true,
       memberships: {
+        where:  { tournament: { deletedAt: null } },
         select: { wins: true, losses: true, points: true, tournamentId: true },
       },
       followers: {

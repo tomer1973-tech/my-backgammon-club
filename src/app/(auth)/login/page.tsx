@@ -5,11 +5,16 @@ import { LoginForm }      from '@/components/auth/login-form'
 export const metadata: Metadata = { title: 'Sign In' }
 
 interface Props {
-  searchParams: Promise<{ from?: string; error?: string }>
+  searchParams: Promise<{ from?: string; returnTo?: string; error?: string; suspended?: string; noprofile?: string }>
 }
 
 export default async function LoginPage(props: Props) {
   const searchParams = await props.searchParams;
+  const notice = searchParams.suspended
+    ? 'This account is suspended. Contact the club admin if you think this is a mistake.'
+    : searchParams.noprofile
+      ? 'This account no longer has a club profile. Contact the club admin to rejoin.'
+      : searchParams.error
   return (
     <div className="animate-fade-in">
       {/* Brand mark */}
@@ -27,15 +32,15 @@ export default async function LoginPage(props: Props) {
       </div>
 
       {/* OAuth / callback error banner */}
-      {searchParams.error && (
+      {notice && (
         <div className="mb-4 rounded-lg border border-loss/40 bg-loss/10 px-4 py-3 text-sm text-loss text-center">
-          {decodeURIComponent(searchParams.error)}
+          {notice}
         </div>
       )}
 
       {/* Form card */}
       <div className="rounded-2xl border border-line bg-surface-raised shadow-lg p-6">
-        <LoginForm />
+        <LoginForm next={searchParams.from ?? searchParams.returnTo} />
       </div>
 
       {/* Quick game — no account needed */}

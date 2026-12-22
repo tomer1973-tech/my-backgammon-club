@@ -15,18 +15,18 @@ export interface NavItem {
 // Mobile bottom bar shows only items without hideOnMobile.
 export const NAV_ITEMS: NavItem[] = [
   { label: 'Home',        href: '/',             icon: 'Trophy',        matchExact: true },
-  { label: 'Quick Game',  href: '/quick-game',   icon: 'Zap',           matchExact: true },
   { label: 'vs AI',       href: '/practice',     icon: 'Bot',           matchExact: true },
-  { label: 'Lessons',     href: '/lessons',      icon: 'GraduationCap', matchExact: true },
+  { label: 'Players',     href: '/players',      icon: 'Users' },
+  { label: 'Ranks',       href: '/leaderboard',  icon: 'Medal' },
   { label: 'Messages',    href: '/messages',     icon: 'MessageCircle' },
-  { label: 'Settings',    href: '/settings',     icon: 'Settings' },
-  // Desktop sidebar only:
+  { label: 'My Stats',    href: '/stats',        icon: 'BarChart2' },
+  // Desktop sidebar only (Settings is the avatar in the phone's top bar):
+  { label: 'Quick Game',  href: '/quick-game',   icon: 'Zap',           matchExact: true, hideOnMobile: true },
+  { label: 'Lessons',     href: '/lessons',      icon: 'GraduationCap', matchExact: true, hideOnMobile: true },
+  { label: 'Settings',    href: '/settings',     icon: 'Settings',                        hideOnMobile: true },
   { label: 'Local Play',  href: '/play',         icon: 'Dices',         matchExact: true, hideOnMobile: true },
   { label: 'Feed',        href: '/feed',          icon: 'Rss',           matchExact: true, hideOnMobile: true },
-  { label: 'Players',     href: '/players',      icon: 'Users',                           hideOnMobile: true },
-  { label: 'Leaderboard', href: '/leaderboard',  icon: 'Medal',                           hideOnMobile: true },
   { label: 'Schedule',    href: '/schedule',     icon: 'CalendarClock',                   hideOnMobile: true },
-  { label: 'My Stats',    href: '/stats',        icon: 'BarChart2',                        hideOnMobile: true },
   { label: 'Rules',       href: '/rules',        icon: 'BookOpen',                        hideOnMobile: true },
   { label: 'Admin',       href: '/admin',        icon: 'ShieldCheck',   adminOnly: true,  hideOnMobile: true },
 ]

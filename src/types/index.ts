@@ -410,6 +410,7 @@ export interface Match extends MatchRow {
   player2Wins?:      number
   winnerName:    string | null
   tournamentName?: string
+  isRanked?:     boolean   // 1-on-1 club match: scored only by the live board
   games:         MatchGame[]
 }
 

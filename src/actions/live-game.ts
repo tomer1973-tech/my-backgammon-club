@@ -9,6 +9,13 @@
  * broadcast on channel `live-game-{id}`, using this row as the source of
  * truth on first load / reconnect.
  *
+ * A turn is: (optionally double) → roll → move → end turn. `dice === null`
+ * means the player on turn has not rolled yet, which is the only moment they
+ * may double. The opening roll is made for the players, so it can't be doubled.
+ *
+ * Every write is conditional on the row's `updatedAt`, so two requests that
+ * race (double tap, two tabs) can never both apply.
+ *
  * Authorization: only the two players of the match (player1/player2, matched
  * by `TournamentMember.playerId === SessionUser.id`) may read or act on a
  * live game. Each player is assigned a fixed `Player` color ('white' |
@@ -17,9 +24,12 @@
  */
 
 import { revalidatePath }     from 'next/cache'
+import { Prisma }             from '@prisma/client'
 import { db }                 from '@/lib/db'
 import { requireSessionUser } from '@/lib/session'
-import { recordGameInMatch }  from './match'
+import { canViewMatchesOf }   from '@/lib/access'
+import { recordGameTx, afterGameRecorded } from '@/lib/match-engine'
+import { isCrawfordGame }     from '@/lib/backgammon/crawford'
 import {
   createInitialBoard, rollDice, getLegalSequences, applyMove, isSequencePrefix,
   isGameOver, getGameType, opponent,
@@ -80,7 +90,7 @@ const matchMemberSelect = {
   id:       true,
   tournamentId: true,
   status:   true,
-  cubeValue: true,
+  targetScore: true,
   player1Id: true,
   player2Id: true,
   player1: { select: { playerId: true } },
@@ -100,71 +110,98 @@ function colorForUser(match: MatchForLive, player1Color: Player, userId: string)
   return null
 }
 
+const STALE = 'The board just changed. Please try again.'
+
+type LiveUpdate = Prisma.LiveGameUpdateManyMutationInput
+
+/** Loads a game and checks that the caller is one of its two players and it is still running. */
+async function loadForPlayer(liveGameId: string) {
+  const user = await requireSessionUser()
+  const row = await db.liveGame.findUnique({ where: { id: liveGameId } })
+  if (!row) return { error: 'Game not found.' }
+  if (row.status !== 'PLAYING') return { error: 'This game has ended.' }
+
+  const match = await loadMatch(row.matchId)
+  if (!match) return { error: 'Match not found.' }
+
+  const live = shape(row)
+  const myColor = colorForUser(match, live.player1Color, user.id)
+  if (!myColor) return { error: 'You are not a player in this match.' }
+  return { live, match, myColor, updatedAt: row.updatedAt }
+}
+
+/** Applies `data` only if nobody else changed the game since we read it. */
+async function commit(liveGameId: string, updatedAt: Date, data: LiveUpdate): Promise<ActionResult<LiveGameData>> {
+  const res = await db.liveGame.updateMany({ where: { id: liveGameId, updatedAt, status: 'PLAYING' }, data })
+  if (res.count !== 1) return { success: false, error: STALE }
+  return { success: true, data: shape(await db.liveGame.findUniqueOrThrow({ where: { id: liveGameId } })) }
+}
+
+function newGameData(player1Color: Player) {
+  const { player, dice } = rollOpening()
+  const board = createInitialBoard() as object
+  return {
+    board,
+    turnStartBoard: board,
+    currentPlayer:  player,
+    dice:           dice as unknown as object,
+    movesPlayed:    [],
+    player1Color,
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // GET OR CREATE
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Reads the live game. Spectators only ever read. A player's first visit
+ * creates game 1; the next game starts only when a player asks for it
+ * (`startNext`), so a refresh never skips past the result of the last one.
+ */
 export async function getOrCreateLiveGame(
   matchId: string,
+  startNext = false,
 ): Promise<ActionResult<{ liveGame: LiveGameData; myColor: Player | null }>> {
   const user = await requireSessionUser()
 
   const match = await loadMatch(matchId)
-  if (!match) return { success: false, error: 'Match not found.' }
+  if (!match || !await canViewMatchesOf(match.tournamentId, user)) {
+    return { success: false, error: 'Match not found.' }
+  }
   if (match.status !== 'ACTIVE' && match.status !== 'COMPLETED') {
     return { success: false, error: 'This match has not started yet.' }
   }
 
-  const existing = await db.liveGame.findUnique({ where: { matchId } })
+  const isPlayer = colorForUser(match, 'white', user.id) !== null
+  let row = await db.liveGame.findUnique({ where: { matchId } })
 
-  // Fresh game — no row yet
-  if (!existing) {
+  if (!row) {
     if (match.status !== 'ACTIVE') return { success: false, error: 'This match is over.' }
-    const { player, dice } = rollOpening()
-    const initialBoard = createInitialBoard() as object
-    const created = await db.liveGame.create({
-      data: {
-        matchId,
-        gameNumber:     1,
-        board:          initialBoard,
-        turnStartBoard: initialBoard,
-        currentPlayer:  player,
-        dice:           dice as unknown as object,
-        movesPlayed:    [],
-        player1Color:   'white',
+    if (!isPlayer) return { success: false, error: 'The players have not opened the board yet.' }
+    // Both players may arrive at once: the unique matchId lets one win, and both read the same row.
+    row = await db.liveGame.upsert({
+      where:  { matchId },
+      update: {},
+      create: { matchId, gameNumber: 1, ...newGameData('white') },
+    })
+  } else if (startNext && isPlayer && row.status === 'FINISHED' && match.status === 'ACTIVE') {
+    await db.liveGame.updateMany({
+      where: { matchId, status: 'FINISHED', gameNumber: row.gameNumber },
+      data:  {
+        ...newGameData(row.player1Color === 'white' ? 'black' : 'white'),
+        gameNumber:  row.gameNumber + 1,
+        cubeValue:   1,
+        cubeOwner:   null,
+        doubleOffer: null,
+        status:      'PLAYING',
+        winner:      null,
       },
     })
-    const liveGame = shape(created)
-    return { success: true, data: { liveGame, myColor: colorForUser(match, liveGame.player1Color, user.id) } }
+    row = await db.liveGame.findUniqueOrThrow({ where: { matchId } })
   }
 
-  // Previous game finished — start the next one (alternating colors)
-  if (existing.status === 'FINISHED' && match.status === 'ACTIVE') {
-    const { player, dice } = rollOpening()
-    const nextPlayer1Color: Player = (existing.player1Color === 'white') ? 'black' : 'white'
-    const initialBoard = createInitialBoard() as object
-    const updated = await db.liveGame.update({
-      where: { matchId },
-      data: {
-        gameNumber:     existing.gameNumber + 1,
-        board:          initialBoard,
-        turnStartBoard: initialBoard,
-        currentPlayer:  player,
-        dice:           dice as unknown as object,
-        movesPlayed:    [],
-        cubeValue:      1,
-        cubeOwner:      null,
-        doubleOffer:    null,
-        player1Color:   nextPlayer1Color,
-        status:         'PLAYING',
-        winner:         null,
-      },
-    })
-    const liveGame = shape(updated)
-    return { success: true, data: { liveGame, myColor: colorForUser(match, liveGame.player1Color, user.id) } }
-  }
-
-  const liveGame = shape(existing)
+  const liveGame = shape(row)
   return { success: true, data: { liveGame, myColor: colorForUser(match, liveGame.player1Color, user.id) } }
 }
 
@@ -172,28 +209,49 @@ export async function getOrCreateLiveGame(
 // FINISH A GAME — feed the result back into the Match
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** Ends the live game and scores it in one transaction: both happen or neither does. */
 async function finishLiveGame(
-  liveGameId: string,
+  live: LiveGameData,
   match: MatchForLive,
-  player1Color: Player,
-  cubeValue: number,
+  updatedAt: Date,
   winner: Player,
   gameType: GameType,
-): Promise<void> {
-  const winnerId = winner === player1Color ? match.player1Id : match.player2Id
+  extra: LiveUpdate = {},
+): Promise<ActionResult<LiveGameData>> {
+  const winnerId = winner === live.player1Color ? match.player1Id : match.player2Id
+  if (!winnerId) return { success: false, error: 'This match is missing a player.' }
 
-  // recordGameInMatch reads the Match's own cubeValue for points — sync it first.
-  await db.match.update({ where: { id: match.id }, data: { cubeValue } })
+  try {
+    const recorded = await db.$transaction(async tx => {
+      const claimed = await tx.liveGame.updateMany({
+        where: { id: live.id, updatedAt, status: 'PLAYING' },
+        data:  { ...extra, status: 'FINISHED', winner, doubleOffer: null },
+      })
+      if (claimed.count !== 1) throw new Error(STALE)
+      return recordGameTx(tx, { matchId: match.id, winnerId, gameType, cubeValue: live.cubeValue })
+    })
+    await afterGameRecorded(recorded)
+  } catch (e) {
+    return { success: false, error: e instanceof Error ? e.message : 'Could not finish the game.' }
+  }
 
-  await recordGameInMatch({ matchId: match.id, winnerId, gameType })
-
-  await db.liveGame.update({
-    where: { matchId: match.id },
-    data:  { status: 'FINISHED', winner, doubleOffer: null },
-  })
-
-  revalidatePath(`/tournaments/${match.tournamentId}/matches/${match.id}`)
   revalidatePath(`/tournaments/${match.tournamentId}/matches/${match.id}/live`)
+  return { success: true, data: shape(await db.liveGame.findUniqueOrThrow({ where: { id: live.id } })) }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ROLL
+// ─────────────────────────────────────────────────────────────────────────────
+
+export async function rollLiveDice(liveGameId: string): Promise<ActionResult<LiveGameData>> {
+  const g = await loadForPlayer(liveGameId)
+  if ('error' in g) return { success: false, error: g.error! }
+  const { live, myColor, updatedAt } = g
+  if (myColor !== live.currentPlayer) return { success: false, error: "It's not your turn." }
+  if (live.doubleOffer) return { success: false, error: 'Waiting for an answer to the double.' }
+  if (live.dice) return { success: false, error: 'You have already rolled.' }
+
+  return commit(liveGameId, updatedAt, { dice: rollDice() as unknown as object })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -204,86 +262,53 @@ export async function applyLiveMove(
   liveGameId: string,
   move: Move,
 ): Promise<ActionResult<LiveGameData>> {
-  const user = await requireSessionUser()
-
-  const existing = await db.liveGame.findUnique({ where: { id: liveGameId } })
-  if (!existing) return { success: false, error: 'Game not found.' }
-  if (existing.status !== 'PLAYING') return { success: false, error: 'This game has ended.' }
-
-  const match = await loadMatch(existing.matchId)
-  if (!match) return { success: false, error: 'Match not found.' }
-
-  const live = shape(existing)
-  const myColor = colorForUser(match, live.player1Color, user.id)
-  if (!myColor) return { success: false, error: 'You are not a player in this match.' }
+  const g = await loadForPlayer(liveGameId)
+  if ('error' in g) return { success: false, error: g.error! }
+  const { live, match, myColor, updatedAt } = g
   if (myColor !== live.currentPlayer) return { success: false, error: "It's not your turn." }
-  if (!live.dice) return { success: false, error: 'Dice have not been rolled yet.' }
+  if (live.doubleOffer) return { success: false, error: 'Waiting for an answer to the double.' }
+  if (!live.dice) return { success: false, error: 'Roll the dice first.' }
 
-  const sequences = getLegalSequences(live.board, live.currentPlayer, live.dice)
+  // Legal sequences are full turns, so they are generated from the turn's start
+  // and this turn's moves must be a prefix of one of them.
+  const sequences = getLegalSequences(live.turnStartBoard, live.currentPlayer, live.dice)
   const candidate = [...live.movesPlayed, move]
-  const valid = sequences.some(seq => isSequencePrefix(candidate, seq.moves))
-  if (!valid) return { success: false, error: 'Illegal move.' }
-
-  const newBoard = applyMove(live.board, live.currentPlayer, move)
-  const newMovesPlayed = candidate
-
-  const winner = isGameOver(newBoard)
-  if (winner) {
-    const gameType = getGameType(newBoard, winner)
-    await db.liveGame.update({
-      where: { id: liveGameId },
-      data:  { board: newBoard as object, movesPlayed: newMovesPlayed as unknown as object },
-    })
-    await finishLiveGame(liveGameId, match, live.player1Color, live.cubeValue, winner, gameType)
-    const finished = await db.liveGame.findUniqueOrThrow({ where: { id: liveGameId } })
-    return { success: true, data: shape(finished) }
+  if (!sequences.some(seq => isSequencePrefix(candidate, seq.moves))) {
+    return { success: false, error: 'Illegal move.' }
   }
 
-  const updated = await db.liveGame.update({
-    where: { id: liveGameId },
-    data:  { board: newBoard as object, movesPlayed: newMovesPlayed as unknown as object },
-  })
-  return { success: true, data: shape(updated) }
+  const board = applyMove(live.board, live.currentPlayer, move)
+  const data: LiveUpdate = { board: board as object, movesPlayed: candidate as unknown as object }
+
+  const winner = isGameOver(board)
+  if (winner) return finishLiveGame(live, match, updatedAt, winner, getGameType(board, winner), data)
+  return commit(liveGameId, updatedAt, data)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// END TURN — pass dice to the opponent
+// END TURN — the opponent then rolls (or doubles) for themselves
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function endLiveTurn(liveGameId: string): Promise<ActionResult<LiveGameData>> {
-  const user = await requireSessionUser()
-
-  const existing = await db.liveGame.findUnique({ where: { id: liveGameId } })
-  if (!existing) return { success: false, error: 'Game not found.' }
-  if (existing.status !== 'PLAYING') return { success: false, error: 'This game has ended.' }
-
-  const match = await loadMatch(existing.matchId)
-  if (!match) return { success: false, error: 'Match not found.' }
-
-  const live = shape(existing)
-  const myColor = colorForUser(match, live.player1Color, user.id)
-  if (!myColor) return { success: false, error: 'You are not a player in this match.' }
+  const g = await loadForPlayer(liveGameId)
+  if ('error' in g) return { success: false, error: g.error! }
+  const { live, myColor, updatedAt } = g
   if (myColor !== live.currentPlayer) return { success: false, error: "It's not your turn." }
-  if (!live.dice) return { success: false, error: 'Dice have not been rolled yet.' }
+  if (live.doubleOffer) return { success: false, error: 'Waiting for an answer to the double.' }
+  if (!live.dice) return { success: false, error: 'Roll the dice first.' }
 
-  const sequences = getLegalSequences(live.board, live.currentPlayer, live.dice)
+  const sequences = getLegalSequences(live.turnStartBoard, live.currentPlayer, live.dice)
   const turnDone = sequences.every(seq =>
     seq.moves.length <= live.movesPlayed.length || !isSequencePrefix(live.movesPlayed, seq.moves),
   )
   if (!turnDone) return { success: false, error: 'You still have moves to play.' }
 
-  const next = opponent(live.currentPlayer)
-  const dice = rollDice()
-  const updated = await db.liveGame.update({
-    where: { id: liveGameId },
-    data: {
-      currentPlayer:  next,
-      dice:           dice as unknown as object,
-      movesPlayed:    [],
-      turnStartBoard: live.board as unknown as object,
-    },
+  return commit(liveGameId, updatedAt, {
+    currentPlayer:  opponent(live.currentPlayer),
+    dice:           Prisma.DbNull,
+    movesPlayed:    [],
+    turnStartBoard: live.board as unknown as object,
   })
-  return { success: true, data: shape(updated) }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -291,30 +316,17 @@ export async function endLiveTurn(liveGameId: string): Promise<ActionResult<Live
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function undoLiveMove(liveGameId: string): Promise<ActionResult<LiveGameData>> {
-  const user = await requireSessionUser()
-
-  const existing = await db.liveGame.findUnique({ where: { id: liveGameId } })
-  if (!existing) return { success: false, error: 'Game not found.' }
-  if (existing.status !== 'PLAYING') return { success: false, error: 'This game has ended.' }
-
-  const match = await loadMatch(existing.matchId)
-  if (!match) return { success: false, error: 'Match not found.' }
-
-  const live = shape(existing)
-  const myColor = colorForUser(match, live.player1Color, user.id)
-  if (!myColor) return { success: false, error: 'You are not a player in this match.' }
+  const g = await loadForPlayer(liveGameId)
+  if ('error' in g) return { success: false, error: g.error! }
+  const { live, myColor, updatedAt } = g
   if (myColor !== live.currentPlayer) return { success: false, error: "It's not your turn." }
   if (live.movesPlayed.length === 0) return { success: false, error: 'No moves to undo.' }
 
-  const newMovesPlayed = live.movesPlayed.slice(0, -1)
+  const movesPlayed = live.movesPlayed.slice(0, -1)
   let board = live.turnStartBoard
-  for (const m of newMovesPlayed) board = applyMove(board, live.currentPlayer, m)
+  for (const m of movesPlayed) board = applyMove(board, live.currentPlayer, m)
 
-  const updated = await db.liveGame.update({
-    where: { id: liveGameId },
-    data:  { board: board as object, movesPlayed: newMovesPlayed as unknown as object },
-  })
-  return { success: true, data: shape(updated) }
+  return commit(liveGameId, updatedAt, { board: board as object, movesPlayed: movesPlayed as unknown as object })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -322,60 +334,49 @@ export async function undoLiveMove(liveGameId: string): Promise<ActionResult<Liv
 // ─────────────────────────────────────────────────────────────────────────────
 
 export async function offerLiveDouble(liveGameId: string): Promise<ActionResult<LiveGameData>> {
-  const user = await requireSessionUser()
-
-  const existing = await db.liveGame.findUnique({ where: { id: liveGameId } })
-  if (!existing) return { success: false, error: 'Game not found.' }
-  if (existing.status !== 'PLAYING') return { success: false, error: 'This game has ended.' }
-
-  const match = await loadMatch(existing.matchId)
-  if (!match) return { success: false, error: 'Match not found.' }
-
-  const live = shape(existing)
-  const myColor = colorForUser(match, live.player1Color, user.id)
-  if (!myColor) return { success: false, error: 'You are not a player in this match.' }
+  const g = await loadForPlayer(liveGameId)
+  if ('error' in g) return { success: false, error: g.error! }
+  const { live, match, myColor, updatedAt } = g
+  if (myColor !== live.currentPlayer) return { success: false, error: 'You can only double on your own turn.' }
   if (live.doubleOffer) return { success: false, error: 'A double is already pending.' }
-  if (live.movesPlayed.length > 0) return { success: false, error: 'You can only double before moving.' }
+  if (live.dice) return { success: false, error: 'You can only double before you roll.' }
   if (live.cubeOwner !== null && live.cubeOwner !== myColor) {
     return { success: false, error: "You don't own the cube." }
   }
   if (live.cubeValue >= 64) return { success: false, error: 'Cube is already at maximum (64).' }
 
-  const updated = await db.liveGame.update({
-    where: { id: liveGameId },
-    data:  { doubleOffer: myColor },
+  const games = await db.matchGame.findMany({
+    where:   { matchId: match.id },
+    orderBy: { gameNumber: 'asc' },
+    select:  { winnerId: true, pointsAwarded: true },
   })
-  return { success: true, data: shape(updated) }
+  if (isCrawfordGame(match.targetScore, games.map(x => ({ byPlayer1: x.winnerId === match.player1Id, points: x.pointsAwarded })))) {
+    return { success: false, error: 'No doubling in this game (Crawford rule): a player is one point from winning.' }
+  }
+
+  return commit(liveGameId, updatedAt, { doubleOffer: myColor })
 }
 
 export async function respondLiveDouble(
   liveGameId: string,
   accept: boolean,
 ): Promise<ActionResult<LiveGameData>> {
-  const user = await requireSessionUser()
-
-  const existing = await db.liveGame.findUnique({ where: { id: liveGameId } })
-  if (!existing) return { success: false, error: 'Game not found.' }
-  if (existing.status !== 'PLAYING') return { success: false, error: 'This game has ended.' }
-
-  const match = await loadMatch(existing.matchId)
-  if (!match) return { success: false, error: 'Match not found.' }
-
-  const live = shape(existing)
-  const myColor = colorForUser(match, live.player1Color, user.id)
-  if (!myColor) return { success: false, error: 'You are not a player in this match.' }
+  const g = await loadForPlayer(liveGameId)
+  if ('error' in g) return { success: false, error: g.error! }
+  const { live, match, myColor, updatedAt } = g
   if (!live.doubleOffer) return { success: false, error: 'No double is pending.' }
   if (live.doubleOffer === myColor) return { success: false, error: "You can't respond to your own double." }
 
-  if (!accept) {
-    await finishLiveGame(liveGameId, match, live.player1Color, live.cubeValue, live.doubleOffer, 'NORMAL')
-    const finished = await db.liveGame.findUniqueOrThrow({ where: { id: liveGameId } })
-    return { success: true, data: shape(finished) }
-  }
+  if (!accept) return finishLiveGame(live, match, updatedAt, live.doubleOffer, 'NORMAL')
+  return commit(liveGameId, updatedAt, { cubeValue: live.cubeValue * 2, cubeOwner: myColor, doubleOffer: null })
+}
 
-  const updated = await db.liveGame.update({
-    where: { id: liveGameId },
-    data:  { cubeValue: live.cubeValue * 2, cubeOwner: myColor, doubleOffer: null },
-  })
-  return { success: true, data: shape(updated) }
+// ─────────────────────────────────────────────────────────────────────────────
+// RESIGN — concede the current game at the current cube value
+// ─────────────────────────────────────────────────────────────────────────────
+
+export async function resignLiveGame(liveGameId: string): Promise<ActionResult<LiveGameData>> {
+  const g = await loadForPlayer(liveGameId)
+  if ('error' in g) return { success: false, error: g.error! }
+  return finishLiveGame(g.live, g.match, g.updatedAt, opponent(g.myColor), 'NORMAL')
 }

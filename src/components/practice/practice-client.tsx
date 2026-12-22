@@ -181,12 +181,11 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
         setAiThinking(false)
         return
       }
-      const nextDice = rollDice()
       setGame({
         boardHistory:   [finalBoard],
         currentPlayer:  humanPlayer,
-        dice:           nextDice,
-        legalSequences: getLegalSequences(finalBoard, humanPlayer, nextDice),
+        dice:           null, // the human rolls, or doubles first
+        legalSequences: [],
         movesPlayed:    [],
         cube,
         doubleOffer:    null,
@@ -214,7 +213,7 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
       }
       setGame(g => g && ({
         ...g,
-        cube: { value: g.cube.value * 2, owner: humanPlayer },
+        cube: { value: g.cube.value * 2, owner: aiPlayer }, // whoever accepts owns the cube
         doubleOffer: null,
       }))
       setAiThinking(false)
@@ -415,6 +414,12 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
     })
   }
 
+  function roll() {
+    if (!game || !liveBoard || game.dice) return
+    const dice = rollDice()
+    setGame({ ...game, dice, legalSequences: getLegalSequences(liveBoard, game.currentPlayer, dice) })
+  }
+
   function endTurn() {
     if (!game || !liveBoard) return
     const next = opponent(game.currentPlayer)
@@ -518,7 +523,7 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
   const humanPips = pipCount(liveBoard, humanPlayer)
   const aiPips    = pipCount(liveBoard, aiPlayer)
   const turnStatus = isHumanTurn
-    ? (noLegalMoves ? 'No moves — passing…' : 'Your move')
+    ? (noLegalMoves ? 'No moves — passing…' : game.dice ? 'Your move' : 'Roll the dice')
     : (aiThinking ? 'AI is thinking…' : 'AI to play')
 
   return (
@@ -647,7 +652,7 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
           <BackgammonBoard
             board={liveBoard}
             perspective={humanPlayer}
-            toMove={isHumanTurn && !turnDone && !noLegalMoves ? humanPlayer : null}
+            toMove={isHumanTurn && game.dice && !turnDone && !noLegalMoves ? humanPlayer : null}
             dice={game.dice}
             legalSequences={game.legalSequences}
             movesPlayed={game.movesPlayed}
@@ -679,7 +684,7 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
                 <p className="text-2xl font-black text-gold tracking-tight mt-1" style={{ textShadow: '0 0 20px hsl(var(--gold)/0.6)' }}>
                   YOUR TURN!
                 </p>
-                <p className="text-xs text-ink-muted">Tap a glowing checker to move</p>
+                <p className="text-xs text-ink-muted">Roll the dice, or double first</p>
               </div>
             </div>
           )}
@@ -723,7 +728,7 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
               onClick={showHint}
               variant="ghost"
               size="sm"
-              disabled={!isHumanTurn || turnDone || noLegalMoves}
+              disabled={!isHumanTurn || !game.dice || turnDone || noLegalMoves}
               className="gap-1.5 text-gold"
             >
               <Lightbulb className="h-4 w-4" />
@@ -731,22 +736,29 @@ export function PracticeClient({ currentUser }: { currentUser: SessionUser | nul
             </Button>
 
             {(game.cube.owner === null || game.cube.owner === humanPlayer)
-              && game.movesPlayed.length === 0 && !game.doubleOffer && (
+              && isHumanTurn && !game.dice && game.cube.value < 64 && (
               <Button onClick={offerDouble} variant="ghost" size="sm" className="gap-1.5">
                 <span className="text-base leading-none">⚂</span>
                 Double → {game.cube.value * 2}
               </Button>
             )}
 
-            <Button
-              onClick={endTurn}
-              size="sm"
-              disabled={!turnDone && !noLegalMoves}
-              className="ml-auto gap-1.5"
-            >
-              {noLegalMoves ? 'Pass turn' : 'End turn'}
-              <ArrowRight className="h-4 w-4" />
-            </Button>
+            {isHumanTurn && !game.dice ? (
+              <Button onClick={roll} size="sm" className="ml-auto gap-1.5">
+                <Dices className="h-4 w-4" />
+                Roll dice
+              </Button>
+            ) : (
+              <Button
+                onClick={endTurn}
+                size="sm"
+                disabled={!turnDone && !noLegalMoves}
+                className="ml-auto gap-1.5"
+              >
+                {noLegalMoves ? 'Pass turn' : 'End turn'}
+                <ArrowRight className="h-4 w-4" />
+              </Button>
+            )}
           </div>
         )}
       </div>

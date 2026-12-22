@@ -21,6 +21,7 @@ import type { ActionResult }   from '@/types'
 const BASE_TOLERANCE  = 100   // rating points, at queue time
 const TOLERANCE_GROWTH = 40   // additional tolerance per 10s waited
 const MAX_TOLERANCE    = 1000 // effectively "anyone" once waited long enough
+const HEARTBEAT_MS     = 10_000 // a waiting player who stopped polling has closed the page
 const MAX_WAIT_MS      = 90_000 // give up searching after 90s with no opponent online
 
 function toleranceFor(waitedMs: number): number {
@@ -50,7 +51,8 @@ export async function joinMatchmakingQueue(): Promise<ActionResult<MatchmakingPo
 
   await db.matchmakingTicket.upsert({
     where:  { playerId: user.id },
-    update: { status: 'WAITING', rating: player.rating, matchId: null, tournamentId: null },
+    // createdAt is the start of the wait: without resetting it, a returning player times out at once.
+    update: { status: 'WAITING', rating: player.rating, matchId: null, tournamentId: null, createdAt: new Date() },
     create: { playerId: user.id, rating: player.rating, status: 'WAITING' },
   })
 
@@ -98,12 +100,17 @@ export async function pollMatchmaking(): Promise<ActionResult<MatchmakingPollRes
     return { success: true, data: { state: 'idle', rating: mine.rating, timedOut: true } }
   }
 
+  // Heartbeat: touches updatedAt so other players know this search is still open.
+  await db.matchmakingTicket.updateMany({ where: { id: mine.id, status: 'WAITING' }, data: { rating: mine.rating } })
+
   const tolerance = toleranceFor(waitedMs)
 
   const candidate = await db.matchmakingTicket.findFirst({
     where: {
-      status:   'WAITING',
-      playerId: { not: user.id },
+      status:    'WAITING',
+      playerId:  { not: user.id },
+      player:    { isSuspended: false },
+      updatedAt: { gte: new Date(Date.now() - HEARTBEAT_MS) },
       rating:   { gte: mine.rating - tolerance, lte: mine.rating + tolerance },
     },
     orderBy: { createdAt: 'asc' },
@@ -124,7 +131,19 @@ export async function pollMatchmaking(): Promise<ActionResult<MatchmakingPollRes
       : { count: 0 }
 
     if (claimedMine.count === 1 && claimedTheirs.count === 1) {
-      const { tournamentId, matchId } = await createFriendlyMatch(mine.playerId, candidate.playerId, user.id)
+      let created
+      try {
+        created = await createFriendlyMatch(mine.playerId, candidate.playerId, user.id)
+      } catch (err) {
+        // Put both players back in the queue instead of leaving them matched to nothing.
+        console.error('[matchmaking] match creation failed:', err)
+        await db.matchmakingTicket.updateMany({
+          where: { id: { in: [mine.id, candidate.id] }, matchId: null },
+          data:  { status: 'WAITING' },
+        })
+        return { success: true, data: { state: 'waiting', rating: mine.rating, waitedMs } }
+      }
+      const { tournamentId, matchId } = created
       await Promise.all([
         db.matchmakingTicket.update({ where: { id: mine.id },      data: { tournamentId, matchId } }),
         db.matchmakingTicket.update({ where: { id: candidate.id }, data: { tournamentId, matchId } }),

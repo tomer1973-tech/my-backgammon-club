@@ -2,6 +2,7 @@
 
 import { db }            from '@/lib/db'
 import { getSessionUser } from '@/lib/session'
+import { visibleTournamentWhere } from '@/lib/access'
 
 export interface FeedMatch {
   id:            string
@@ -49,6 +50,7 @@ export async function getActivityFeed(): Promise<{
     where: {
       status: 'COMPLETED',
       completedAt: { not: null },
+      tournament:  visibleTournamentWhere(user),
       OR: [
         { player1Id: { in: memberIds } },
         { player2Id: { in: memberIds } },

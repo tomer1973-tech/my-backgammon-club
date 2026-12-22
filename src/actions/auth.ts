@@ -6,6 +6,7 @@ import { headers } from 'next/headers'
 import { createClient }    from '@/lib/supabase/server'
 import { db }              from '@/lib/db'
 import { requireSessionUser } from '@/lib/session'
+import { safeRedirectPath }   from '@/lib/safe-redirect'
 import {
   loginSchema,
   registerSchema,
@@ -68,7 +69,7 @@ export async function login(
     }
   }
 
-  redirect('/')
+  redirect(safeRedirectPath(formData.get('next')))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

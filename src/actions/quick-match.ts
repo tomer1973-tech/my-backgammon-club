@@ -34,7 +34,7 @@ export async function searchRegisteredPlayers(
     where: {
       OR: [
         { name:  { contains: q, mode: 'insensitive' } },
-        { email: { contains: q, mode: 'insensitive' } },
+        { email: { equals: q, mode: 'insensitive' } } /* exact only: partial matches would let anyone guess emails */,
       ],
     },
     select: { id: true, name: true, avatarUrl: true },

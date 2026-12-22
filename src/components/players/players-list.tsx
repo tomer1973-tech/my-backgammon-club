@@ -89,7 +89,7 @@ export function PlayersList({ players, meId }: PlayersListProps) {
               <div
                 key={p.id}
                 className={cn(
-                  'flex items-center gap-3 rounded-xl border px-4 py-3 transition-colors',
+                  'flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3 transition-colors sm:flex-nowrap',
                   isMe
                     ? 'border-line-gold/50 bg-gold/5'
                     : 'border-line bg-surface-raised',
@@ -148,7 +148,7 @@ export function PlayersList({ players, meId }: PlayersListProps) {
 
                 {/* Social actions — skip self */}
                 {!isMe && meId && (
-                  <div className="flex flex-wrap items-center justify-end gap-2 sm:flex-nowrap">
+                  <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto sm:flex-nowrap sm:justify-end">
                     <ChallengeButton targetPlayerId={p.id} />
                     <MessageButton targetPlayerId={p.id} targetName={p.name} />
                     <FollowButton

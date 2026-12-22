@@ -2,6 +2,7 @@
 
 import { maskEmail } from '@/lib/privacy'
 
+import { randomBytes }          from 'crypto'
 import { revalidatePath }       from 'next/cache'
 import { db }                   from '@/lib/db'
 import { requireSessionUser, getSessionUser } from '@/lib/session'
@@ -300,7 +301,7 @@ export async function removeFromGroup(
   })
   if (!group) throw new Error('Group not found')
 
-  await db.friendGroupMember.delete({ where: { id: memberId } })
+  await db.friendGroupMember.deleteMany({ where: { id: memberId, groupId } })
 
   revalidatePath('/groups')
 }
@@ -437,7 +438,7 @@ export async function createGroupTournament(params: {
   if (!group) throw new Error('Only the group owner can create tournaments')
 
   // Generate unique code
-  const code = Math.random().toString(36).slice(2, 8).toUpperCase()
+  const code = Array.from(randomBytes(6), b => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]).join('')
 
   const tournament = await db.tournament.create({
     data: {

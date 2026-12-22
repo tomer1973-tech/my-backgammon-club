@@ -34,6 +34,9 @@ export async function sendChallenge(toPlayerId: string): Promise<ActionResult<{ 
   })
   if (existing) return { success: true, data: { challengeId: existing.id } }
 
+  const pending = await db.challenge.count({ where: { fromId: user.id, status: 'PENDING' } })
+  if (pending >= 10) return { success: false, error: 'You have 10 open invites. Cancel one first.' }
+
   const challenge = await db.challenge.create({
     data: { fromId: user.id, toId: toPlayerId, status: 'PENDING' },
   })
@@ -60,12 +63,23 @@ export async function respondChallenge(
     return { success: true, data: null }
   }
 
-  const { tournamentId, matchId } = await createFriendlyMatch(challenge.fromId, challenge.toId, user.id)
-
-  await db.challenge.update({
-    where: { id: challengeId },
-    data:  { status: 'ACCEPTED', tournamentId, matchId },
+  // Claim it first so a double tap can't create two matches.
+  const claimed = await db.challenge.updateMany({
+    where: { id: challengeId, status: 'PENDING' },
+    data:  { status: 'ACCEPTED' },
   })
+  if (claimed.count !== 1) return { success: false, error: 'This challenge is no longer pending.' }
+
+  let created
+  try {
+    created = await createFriendlyMatch(challenge.fromId, challenge.toId, user.id)
+  } catch (err) {
+    console.error('[challenge] match creation failed:', err)
+    await db.challenge.update({ where: { id: challengeId }, data: { status: 'PENDING' } })
+    return { success: false, error: "Couldn't start the match. Please try again." }
+  }
+  const { tournamentId, matchId } = created
+  await db.challenge.update({ where: { id: challengeId }, data: { tournamentId, matchId } })
 
   return { success: true, data: { tournamentId, matchId } }
 }

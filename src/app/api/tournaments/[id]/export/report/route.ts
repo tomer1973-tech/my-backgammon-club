@@ -2,6 +2,7 @@ import { NextRequest, NextResponse }     from 'next/server'
 import { renderToBuffer }               from '@react-pdf/renderer'
 import React                            from 'react'
 import { db }                           from '@/lib/db'
+import { canViewTournament }        from '@/lib/access'
 import { requireSessionUser }           from '@/lib/session'
 import { getStandings }                 from '@/actions/match'
 import { computeTournamentSnapshot,
@@ -13,13 +14,17 @@ import { TOURNAMENT_FORMAT_LABEL,
 
 export async function GET(_request: NextRequest, props: { params: Promise<{ id: string }> }) {
   const params = await props.params;
+  let user
   try {
-    await requireSessionUser()
+    user = await requireSessionUser()
   } catch {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
   const tournamentId = params.id
+  if (!await canViewTournament(tournamentId, user)) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 })
+  }
 
   const [tournament, standings, matchRows, gameRows] = await Promise.all([
     db.tournament.findUnique({ where: { id: tournamentId } }),

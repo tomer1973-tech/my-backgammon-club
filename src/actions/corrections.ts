@@ -4,6 +4,7 @@ import { revalidatePath }     from 'next/cache'
 import { z }                  from 'zod'
 import { db }                 from '@/lib/db'
 import { requireSessionUser } from '@/lib/session'
+import { rebuildStandings }   from '@/lib/standings'
 import { GAME_TYPE_MULTIPLIER, type ActionResult, type GameType } from '@/types'
 
 // Organizer corrections after a result was recorded. Every change re-derives the
@@ -37,25 +38,6 @@ async function requireOrganizer(tournamentId: string) {
 
 export async function canCorrectTournament(tournamentId: string): Promise<boolean> {
   try { await requireOrganizer(tournamentId); return true } catch { return false }
-}
-
-async function rebuildStandings(tx: Tx, tournamentId: string) {
-  const [t, members, matches] = await Promise.all([
-    tx.tournament.findUniqueOrThrow({ where: { id: tournamentId }, select: { pointsPerWin: true } }),
-    tx.tournamentMember.findMany({ where: { tournamentId }, select: { id: true, pointsAdjustment: true } }),
-    tx.match.findMany({
-      where:  { tournamentId, status: 'COMPLETED', winnerId: { not: null } },
-      select: { winnerId: true, player1Id: true, player2Id: true },
-    }),
-  ])
-  for (const m of members) {
-    const wins   = matches.filter(x => x.winnerId === m.id).length
-    const losses = matches.filter(x => x.winnerId !== m.id && (x.player1Id === m.id || x.player2Id === m.id)).length
-    await tx.tournamentMember.update({
-      where: { id: m.id },
-      data:  { wins, losses, points: wins * t.pointsPerWin + m.pointsAdjustment },
-    })
-  }
 }
 
 /**
